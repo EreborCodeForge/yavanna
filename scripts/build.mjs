@@ -82,11 +82,16 @@ if (diagnostics.length > 0) {
   process.exit(1);
 }
 
-// Copy worker bootstrap
-const bootstrapSrc = path.join(root, 'src/adapters/execution/process/worker-bootstrap.cjs');
-const bootstrapDestDir = path.join(dist, 'adapters/execution/process');
-mkdirSync(bootstrapDestDir, { recursive: true });
-cpSync(bootstrapSrc, path.join(bootstrapDestDir, 'worker-bootstrap.cjs'));
+// Copy worker bootstraps
+const processBootstrapSrc = path.join(root, 'src/adapters/execution/process/worker-bootstrap.cjs');
+const processBootstrapDest = path.join(dist, 'adapters/execution/process');
+mkdirSync(processBootstrapDest, { recursive: true });
+cpSync(processBootstrapSrc, path.join(processBootstrapDest, 'worker-bootstrap.cjs'));
+
+const threadBootstrapSrc = path.join(root, 'src/adapters/execution/thread/thread-bootstrap.cjs');
+const threadBootstrapDest = path.join(dist, 'adapters/execution/thread');
+mkdirSync(threadBootstrapDest, { recursive: true });
+cpSync(threadBootstrapSrc, path.join(threadBootstrapDest, 'thread-bootstrap.cjs'));
 
 writeFileSync(
   path.join(dist, 'package.json'),

@@ -307,6 +307,15 @@ export class MemoryAdapter implements StorageAdapter {
           if (j.status !== 'PENDING' && j.status !== 'RETRY_WAIT') return false;
           if (j.availableAt > now) return false;
           if (req.workers && !req.workers.includes(j.worker)) return false;
+          if (req.workerMatches && req.workerMatches.length > 0) {
+            const ok = req.workerMatches.some(
+              (m) =>
+                m.name === j.worker &&
+                (m.version === undefined || m.version === j.version) &&
+                (m.digest === undefined || m.digest === j.digest),
+            );
+            if (!ok) return false;
+          }
           const def = this.versions.get(this.versionKey(j.worker, j.version));
           if (!def) return false;
           if (def.state === 'QUARANTINED' || def.state === 'REJECTED' || def.state === 'RETIRED') {
@@ -327,9 +336,10 @@ export class MemoryAdapter implements StorageAdapter {
         job.status = 'PENDING';
         job.updatedAt = now;
       }
+
       assertJobTransition(job.status, 'LEASED');
       job.status = 'LEASED';
-      job.attempts += 1;
+      // Attempts are consumed only when execution starts (markRunning).
       job.generation += 1;
       job.leaseOwner = req.owner;
       job.leaseToken = createId('lease');
@@ -342,7 +352,7 @@ export class MemoryAdapter implements StorageAdapter {
         version: job.version,
         digest: job.digest,
         payload: job.payload,
-        attempt: job.attempts,
+        attempt: job.attempts + 1,
         leaseOwner: job.leaseOwner,
         leaseToken: job.leaseToken,
         generation: job.generation,
@@ -355,6 +365,23 @@ export class MemoryAdapter implements StorageAdapter {
     });
   }
 
+  async releaseClaim(lease: JobLease): Promise<boolean> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const job = this.jobs.get(lease.jobId);
+      if (!job || !this.matchesLease(job, lease)) return false;
+      if (job.status !== 'LEASED') return false;
+      assertJobTransition(job.status, 'PENDING');
+      job.status = 'PENDING';
+      delete job.leaseOwner;
+      delete job.leaseToken;
+      delete job.leaseUntil;
+      job.availableAt = this.clock();
+      job.updatedAt = this.clock();
+      return true;
+    });
+  }
+
   async markRunning(lease: JobLease): Promise<boolean> {
     return this.serial(() => {
       this.ensureOpen();
@@ -362,6 +389,7 @@ export class MemoryAdapter implements StorageAdapter {
       if (!job || !this.matchesLease(job, lease)) return false;
       if (job.status !== 'LEASED') return false;
       assertJobTransition(job.status, 'RUNNING');
+      job.attempts += 1;
       job.status = 'RUNNING';
       job.updatedAt = this.clock();
       return true;
@@ -559,6 +587,42 @@ export class MemoryAdapter implements StorageAdapter {
       this.ensureOpen();
       const job = this.jobs.get(id);
       return job ? this.toRecord(job) : null;
+    });
+  }
+
+  async listEligible(limit = 50): Promise<readonly JobRecord[]> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const now = this.clock();
+      return [...this.jobs.values()]
+        .filter(
+          (j) =>
+            (j.status === 'PENDING' || j.status === 'RETRY_WAIT') && j.availableAt <= now,
+        )
+        .sort((a, b) => {
+          if (b.priority !== a.priority) return b.priority - a.priority;
+          return a.createdAt - b.createdAt;
+        })
+        .slice(0, limit)
+        .map((j) => this.toRecord(j));
+    });
+  }
+
+  async purgeTerminal(retain: number): Promise<number> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const terminal = [...this.jobs.values()]
+        .filter((j) => isTerminalJob(j.status))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const toDelete = terminal.slice(Math.max(0, retain));
+      for (const job of toDelete) {
+        this.jobs.delete(job.id);
+        if (job.idempotencyKey) {
+          const key = this.dedupKey(job.namespace, job.worker, job.idempotencyKey);
+          if (this.dedup.get(key) === job.id) this.dedup.delete(key);
+        }
+      }
+      return toDelete.length;
     });
   }
 

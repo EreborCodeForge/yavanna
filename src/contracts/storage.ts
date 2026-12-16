@@ -51,6 +51,8 @@ export interface StorageAdapter {
   ): Promise<void>;
   enqueue(req: AdmissionRequest): Promise<JobReceipt>;
   claim(req: ClaimRequest): Promise<JobLease | null>;
+  /** Return a LEASED job to PENDING without consuming an execution attempt. */
+  releaseClaim(lease: JobLease): Promise<boolean>;
   markRunning(lease: JobLease): Promise<boolean>;
   renew(lease: JobLease, leaseMs: number): Promise<boolean>;
   complete(lease: JobLease, result: JsonValue, resultBytes: number): Promise<CommitResult>;
@@ -58,6 +60,8 @@ export interface StorageAdapter {
   recoverExpired(limit: number): Promise<RecoverySummary>;
   cancel(id: string): Promise<CancelResult>;
   getJob(id: string): Promise<JobRecord | null>;
+  listEligible(limit?: number): Promise<readonly JobRecord[]>;
+  purgeTerminal(retain: number): Promise<number>;
   counts(): Promise<{ pending: number; running: number; queueBytes: number }>;
   close(): Promise<void>;
 }

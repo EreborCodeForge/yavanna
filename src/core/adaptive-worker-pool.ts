@@ -1,4 +1,3 @@
-import { availableParallelism } from 'node:os';
 import { MemoryAdapter, payloadDigest } from '../adapters/storage/memory/memory-adapter.js';
 import { ProcessAdapter } from '../adapters/execution/process/process-adapter.js';
 import {
@@ -23,6 +22,7 @@ import type { ExecutionAdapter, InstanceHandle } from '../contracts/execution.js
 import type { StorageAdapter } from '../contracts/storage.js';
 import type {
   CloseOptions,
+  JobLease,
   JobReceipt,
   JobRecord,
   JobWaitOptions,
@@ -36,15 +36,37 @@ import type {
   PoolHealth,
 } from '../contracts/types.js';
 import { resolveAuthorizedHandlerPath } from '../registry/artifact.js';
+import { computeResourceBudget, type ResourceBudget } from '../resources/budget.js';
+import { discoverInfrastructure, type InfraSnapshot } from '../resources/discovery.js';
+import { HillClimber } from '../optimization/hill-climb.js';
+import { WorkloadProfiler } from '../optimization/profiler.js';
 import { BackpressureController } from '../safety/backpressure.js';
+import { CircuitBreaker } from '../safety/circuit-breaker.js';
+import { FairnessScheduler } from '../safety/fairness.js';
 import { RestartGuard } from '../safety/restart-guard.js';
 import { assertPoolTransition, isTerminalJob } from '../state/transitions.js';
+import { EventBus, type PoolEventListener } from '../telemetry/events.js';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
 
 interface ManagedInstance {
   handle: InstanceHandle;
   definition: ResolvedWorkerDefinition;
   busy: boolean;
+  lastUsedAt: number;
+  abort?: AbortController;
 }
+
+interface ArtifactLock {
+  path: string;
+  digest: string;
+  mtimeMs: number;
+  size: number;
+}
+
+const IDLE_EVICT_MS = 30_000;
+const MAX_TERMINAL_RETAIN = 500;
+const MAX_WAITERS_TOTAL = 1_000;
 
 export class AdaptiveWorkerPool {
   private readonly config: ResolvedPoolConfig;
@@ -52,6 +74,11 @@ export class AdaptiveWorkerPool {
   private readonly execution: ExecutionAdapter;
   private readonly backpressure: BackpressureController;
   private readonly restartGuard: RestartGuard;
+  private readonly fairness = new FairnessScheduler();
+  private readonly profiler = new WorkloadProfiler();
+  private readonly events = new EventBus();
+  private readonly breakers = new Map<string, CircuitBreaker>();
+  private readonly artifactLocks = new Map<string, ArtifactLock>();
   private readonly ownerId: string;
 
   private lifecycle: PoolLifecycleState = 'STOPPED';
@@ -59,8 +86,16 @@ export class AdaptiveWorkerPool {
   private started = false;
   private dispatchTimer: NodeJS.Timeout | null = null;
   private recoverTimer: NodeJS.Timeout | null = null;
+  private optimizeTimer: NodeJS.Timeout | null = null;
   private instances = new Map<string, ManagedInstance>();
-  private dispatching = false;
+  private allocating = 0;
+  private dispatchRunning = false;
+  private readonly inflight = new Set<Promise<void>>();
+  private climber: HillClimber | null = null;
+  private infra: InfraSnapshot | null = null;
+  private budget: ResourceBudget | null = null;
+  private closing = false;
+
   private readonly waiters = new Map<
     string,
     Set<{
@@ -97,17 +132,19 @@ export class AdaptiveWorkerPool {
 
   constructor(options: AdaptiveWorkerPoolOptions = {}) {
     this.config = resolveConfig(options);
-    this.storage = options.storage ?? new MemoryAdapter({
-      maxPending: this.config.queue.maxPending,
-      maxOutstandingBytes: this.config.queue.maxOutstandingBytes,
-      maxResultBytes: this.config.queue.maxResultBytes,
-      clock: this.config.clock,
-    });
-    if (
-      options.execution?.adapter &&
-      typeof options.execution.adapter !== 'string'
-    ) {
+    this.storage =
+      options.storage ??
+      new MemoryAdapter({
+        maxPending: this.config.queue.maxPending,
+        maxOutstandingBytes: this.config.queue.maxOutstandingBytes,
+        maxResultBytes: this.config.queue.maxResultBytes,
+        clock: this.config.clock,
+      });
+    if (options.execution?.adapter && typeof options.execution.adapter !== 'string') {
       this.execution = options.execution.adapter;
+    } else if (options.execution?.adapter === 'thread') {
+      // Lazy: ThreadAdapter resolved at start to avoid circular imports in CJS bundle edge cases
+      throw invalidInput('Pass a ThreadAdapter instance via execution.adapter');
     } else {
       this.execution = new ProcessAdapter({
         envAllowlist: this.config.envAllowlist,
@@ -144,6 +181,14 @@ export class AdaptiveWorkerPool {
     };
   }
 
+  on(listener: PoolEventListener): () => void {
+    return this.events.on(listener);
+  }
+
+  eventHistory() {
+    return this.events.history();
+  }
+
   async start(): Promise<void> {
     if (this.lifecycle === 'RUNNING' || this.lifecycle === 'RECOVERING') return;
     assertPoolTransition(this.lifecycle, 'BOOTING');
@@ -156,21 +201,52 @@ export class AdaptiveWorkerPool {
       }
       assertPoolTransition(this.lifecycle, 'RECOVERING');
       this.lifecycle = 'RECOVERING';
+      this.events.emit({
+        type: 'recovery.started',
+        at: this.config.clock(),
+        namespace: this.config.namespace,
+      });
       await this.storage.recoverExpired(100);
+
+      this.infra = await discoverInfrastructure();
+      this.budget = computeResourceBudget(this.infra, {
+        cpuTarget: 0.85,
+        memoryReserveRatio: 0.2,
+        absoluteMaxWorkers: this.config.execution.absoluteMaxWorkers,
+        minWorkers: this.config.execution.minWorkers,
+        allowOversubscription: true,
+      });
+      this.climber = new HillClimber(
+        Math.max(1, this.config.execution.minWorkers),
+        this.config.execution.minWorkers,
+        this.maxWorkerSlots(),
+        15_000,
+        10,
+      );
+
       assertPoolTransition(this.lifecycle, 'RUNNING');
       this.lifecycle = 'RUNNING';
       this.started = true;
       this.backpressure.open();
       this.dispatchTimer = setInterval(() => {
-        void this.dispatchLoop();
+        void this.safeDispatch();
       }, 25);
       this.recoverTimer = setInterval(() => {
-        void this.recoverLoop();
+        void this.safeRecover();
       }, 1_000);
-      // Unref so tests/process can exit if pool forgotten — close() still clears them.
+      this.optimizeTimer = setInterval(() => {
+        void this.safeOptimize();
+      }, 5_000);
       this.dispatchTimer.unref?.();
       this.recoverTimer.unref?.();
-      void this.dispatchLoop();
+      this.optimizeTimer.unref?.();
+      this.events.emit({
+        type: 'pool.started',
+        at: this.config.clock(),
+        namespace: this.config.namespace,
+        data: { maxWorkers: this.maxWorkerSlots() },
+      });
+      void this.safeDispatch();
     } catch (err) {
       this.lifecycle = 'STOPPED';
       this.health = 'FAILED';
@@ -191,6 +267,13 @@ export class AdaptiveWorkerPool {
       request.handler,
       this.config.authorizedRoots,
     );
+    const stat = await fs.stat(absolutePath);
+    this.artifactLocks.set(`${request.name}@${request.version}`, {
+      path: absolutePath,
+      digest,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    });
 
     const def: ResolvedWorkerDefinition = {
       name: request.name,
@@ -214,6 +297,12 @@ export class AdaptiveWorkerPool {
         digest: def.artifactDigest,
       });
     }
+    this.events.emit({
+      type: 'worker.registered',
+      at: this.config.clock(),
+      namespace: this.config.namespace,
+      data: { worker: def.name, version: def.version },
+    });
     await this.ensureCapacity(def);
     return receipt;
   }
@@ -226,6 +315,12 @@ export class AdaptiveWorkerPool {
       throw payloadTooLarge(this.config.queue.maxPayloadBytes);
     }
 
+    const waiterCount = [...this.waiters.values()].reduce((n, s) => n + s.size, 0);
+    if (waiterCount >= Math.min(MAX_WAITERS_TOTAL, this.config.backpressure.maxWaiters * 10)) {
+      this.counters.backpressureEvents += 1;
+      throw queueFull(250);
+    }
+
     const counts = await this.storage.counts();
     if (
       this.backpressure.shouldReject({
@@ -236,6 +331,12 @@ export class AdaptiveWorkerPool {
       })
     ) {
       this.counters.backpressureEvents += 1;
+      this.events.emit({
+        type: 'backpressure.enabled',
+        at: this.config.clock(),
+        namespace: this.config.namespace,
+        reason: 'queue_pressure',
+      });
       throw queueFull(250);
     }
 
@@ -249,6 +350,10 @@ export class AdaptiveWorkerPool {
     }
     if (active.state === 'DRAINING' || active.state === 'RETIRED' || active.state === 'REJECTED') {
       throw workerUnavailable(request.worker, `state=${active.state}`);
+    }
+    const breaker = this.breakerFor(active.name, active.version);
+    if (!breaker.allow()) {
+      throw workerUnavailable(request.worker, 'circuit_open');
     }
 
     try {
@@ -269,8 +374,16 @@ export class AdaptiveWorkerPool {
           ? { idempotencyKey: request.idempotencyKey }
           : {}),
       });
-      if (!receipt.duplicate) this.counters.jobsAccepted += 1;
-      void this.dispatchLoop();
+      if (!receipt.duplicate) {
+        this.counters.jobsAccepted += 1;
+        this.events.emit({
+          type: 'job.accepted',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          data: { jobId: receipt.id, worker: receipt.worker },
+        });
+      }
+      void this.safeDispatch();
       return receipt;
     } catch (err) {
       if (err instanceof YavannaError) throw err;
@@ -308,6 +421,7 @@ export class AdaptiveWorkerPool {
 
   async close(opts: CloseOptions = {}): Promise<void> {
     if (this.lifecycle === 'STOPPED') return;
+    this.closing = true;
     const mode = opts.mode ?? 'drain';
     const timeoutMs = opts.timeoutMs ?? 30_000;
     if (this.lifecycle === 'RUNNING') {
@@ -323,28 +437,43 @@ export class AdaptiveWorkerPool {
       clearInterval(this.recoverTimer);
       this.recoverTimer = null;
     }
+    if (this.optimizeTimer) {
+      clearInterval(this.optimizeTimer);
+      this.optimizeTimer = null;
+    }
 
     const deadline = this.config.clock() + timeoutMs;
     if (mode === 'drain') {
       while (this.config.clock() < deadline) {
         const counts = await this.storage.counts();
-        if (counts.running === 0 && counts.pending === 0) break;
-        await this.dispatchLoop();
+        if (counts.running === 0 && counts.pending === 0 && this.inflight.size === 0) break;
+        await this.safeDispatch();
         await sleep(25);
       }
     }
+
+    // Abort in-flight work and wait briefly
+    for (const inst of this.instances.values()) {
+      inst.abort?.abort();
+    }
+    const settle = Promise.allSettled([...this.inflight]);
+    await Promise.race([settle, sleep(Math.max(0, deadline - this.config.clock()))]);
 
     await this.execution.close();
     this.instances.clear();
     await this.storage.close();
     this.lifecycle = 'STOPPED';
     this.started = false;
+    this.closing = false;
     for (const [, set] of this.waiters) {
-      for (const waiter of set) {
-        waiter.reject(poolClosed());
-      }
+      for (const waiter of set) waiter.reject(poolClosed());
     }
     this.waiters.clear();
+    this.events.emit({
+      type: 'pool.closed',
+      at: this.config.clock(),
+      namespace: this.config.namespace,
+    });
   }
 
   private ensureRunning(): void {
@@ -370,6 +499,11 @@ export class AdaptiveWorkerPool {
     if (existing && isTerminalJob(existing.status)) return existing;
 
     const timeoutMs = opts.timeoutMs ?? 60_000;
+    const totalWaiters = [...this.waiters.values()].reduce((n, s) => n + s.size, 0);
+    if (totalWaiters >= this.config.backpressure.maxWaiters) {
+      throw queueFull(this.config.backpressure.waitTimeoutMs);
+    }
+
     return new Promise<JobRecord>((resolve, reject) => {
       const entry = { resolve, reject };
       let set = this.waiters.get(id);
@@ -387,7 +521,9 @@ export class AdaptiveWorkerPool {
       const onAbort = () => {
         clearTimeout(timer);
         set!.delete(entry);
-        reject(new YavannaError({ code: 'JOB_CANCELLED', message: 'Wait aborted', retryable: false }));
+        reject(
+          new YavannaError({ code: 'JOB_CANCELLED', message: 'Wait aborted', retryable: false }),
+        );
       };
       opts.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -413,38 +549,94 @@ export class AdaptiveWorkerPool {
     this.waiters.delete(job.id);
   }
 
-  private maxWorkerSlots(): number {
-    const configured = this.config.execution.maxWorkers;
-    if (configured === 'auto') {
-      return Math.min(
-        this.config.execution.absoluteMaxWorkers,
-        Math.max(this.config.execution.minWorkers, availableParallelism()),
-      );
+  private breakerFor(name: string, version: string): CircuitBreaker {
+    const key = `${name}@${version}`;
+    let breaker = this.breakers.get(key);
+    if (!breaker) {
+      breaker = new CircuitBreaker({
+        failureThreshold: 5,
+        openMs: 15_000,
+        halfOpenProbes: 1,
+        clock: this.config.clock,
+      });
+      this.breakers.set(key, breaker);
     }
-    return Math.min(this.config.execution.absoluteMaxWorkers, configured);
+    return breaker;
   }
 
-  private async ensureCapacity(def: ResolvedWorkerDefinition): Promise<void> {
-    const forVersion = [...this.instances.values()].filter(
-      (i) => i.definition.name === def.name && i.definition.version === def.version,
-    );
-    const idle = forVersion.filter((i) => !i.busy);
-    if (idle.length > 0) return;
-    if (this.instances.size >= this.maxWorkerSlots()) return;
+  private maxWorkerSlots(): number {
+    const configured = this.config.execution.maxWorkers;
+    const absolute = this.config.execution.absoluteMaxWorkers;
+    const budgetMax = this.budget?.maxConcurrentWorkers ?? absolute;
+    const climbMax = this.climber?.slots ?? budgetMax;
+    // Explicit maxWorkers is honored (capped by absoluteMax). Budget/climber guide `auto` mode.
+    if (configured === 'auto') {
+      return Math.max(
+        this.config.execution.minWorkers,
+        Math.min(absolute, budgetMax, climbMax),
+      );
+    }
+    return Math.max(this.config.execution.minWorkers, Math.min(absolute, configured));
+  }
 
-    const decision = this.restartGuard.authorize(def.name, def.version);
-    // First spawn is not a restart — allow even if budget says no only when zero instances
-    const isFirst = forVersion.length === 0;
-    if (!isFirst && !decision.allowed) {
-      await this.storage.setVersionState(def.name, def.version, 'QUARANTINED');
-      this.health = 'DEGRADED';
-      return;
-    }
-    if (!isFirst) {
-      this.restartGuard.begin(def.name, def.version);
-      if (decision.backoffMs > 0) await sleep(decision.backoffMs);
-    }
+  private async verifyArtifact(def: ResolvedWorkerDefinition): Promise<boolean> {
+    const lock = this.artifactLocks.get(`${def.name}@${def.version}`);
+    if (!lock) return true;
     try {
+      const stat = await fs.stat(lock.path);
+      if (stat.mtimeMs !== lock.mtimeMs || stat.size !== lock.size) return false;
+      const buf = await fs.readFile(lock.path);
+      const digest = createHash('sha256').update(buf).digest('hex');
+      return digest === lock.digest && digest === def.artifactDigest;
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensureCapacity(def: ResolvedWorkerDefinition): Promise<ManagedInstance | null> {
+    const forVersion = [...this.instances.values()].filter(
+      (i) =>
+        i.definition.name === def.name &&
+        i.definition.version === def.version &&
+        i.definition.artifactDigest === def.artifactDigest,
+    );
+    const idle = forVersion.find((i) => !i.busy);
+    if (idle) return idle;
+
+    // Evict idle workers from other definitions if at capacity
+    if (this.instances.size + this.allocating >= this.maxWorkerSlots()) {
+      const evicted = await this.evictIdleOther(def);
+      if (!evicted && this.instances.size + this.allocating >= this.maxWorkerSlots()) {
+        return null;
+      }
+    }
+
+    const decision = this.restartGuard.authorize(def.name, def.version, {
+      existingInstances: forVersion.length,
+    });
+    if (!decision.allowed) {
+      if (decision.reason.includes('budget')) {
+        await this.storage.setVersionState(def.name, def.version, 'QUARANTINED');
+        this.health = 'DEGRADED';
+        this.events.emit({
+          type: 'worker.quarantined',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          reason: decision.reason,
+          data: { worker: def.name, version: def.version },
+        });
+      }
+      return null;
+    }
+
+    const isFirstEver = decision.reason === 'first_spawn';
+    this.allocating += 1;
+    this.restartGuard.begin(def.name, def.version);
+    try {
+      if (!isFirstEver && decision.backoffMs > 0) await sleep(decision.backoffMs);
+      if (!(await this.verifyArtifact(def))) {
+        throw invalidInput('Worker artifact changed after registration (immutability violation)');
+      }
       const handle = await this.execution.spawn(def, {
         maxPayloadBytes: this.config.queue.maxPayloadBytes,
         maxResultBytes: this.config.queue.maxResultBytes,
@@ -452,149 +644,295 @@ export class AdaptiveWorkerPool {
         startupTimeoutMs: this.config.execution.startupTimeoutMs,
         taskTimeoutMs: this.config.execution.taskTimeoutMs,
       });
-      this.instances.set(handle.id, { handle, definition: def, busy: false });
-      if (!isFirst) {
+      const managed: ManagedInstance = {
+        handle,
+        definition: def,
+        busy: false,
+        lastUsedAt: this.config.clock(),
+      };
+      this.instances.set(handle.id, managed);
+      if (isFirstEver) {
+        this.restartGuard.markSpawned(def.name, def.version);
+      } else {
         this.restartGuard.commit(def.name, def.version, decision.backoffMs);
         this.counters.workerRestarts += 1;
       }
+      return managed;
     } catch (err) {
-      if (!isFirst) this.restartGuard.abort(def.name, def.version);
+      this.restartGuard.abort(def.name, def.version);
       this.health = 'DEGRADED';
-      throw err;
+      this.events.emit({
+        type: 'pool.degraded',
+        at: this.config.clock(),
+        namespace: this.config.namespace,
+        reason: err instanceof Error ? err.message : 'spawn_failed',
+      });
+      return null;
+    } finally {
+      this.allocating -= 1;
     }
   }
 
-  private async recoverLoop(): Promise<void> {
-    if (this.lifecycle !== 'RUNNING' && this.lifecycle !== 'DRAINING') return;
+  private async evictIdleOther(needed: ResolvedWorkerDefinition): Promise<boolean> {
+    // Prefer long-idle workers; if none, still evict any idle foreign definition to free a slot.
+    const foreignIdle = [...this.instances.values()]
+      .filter(
+        (i) =>
+          !i.busy &&
+          (i.definition.name !== needed.name ||
+            i.definition.version !== needed.version ||
+            i.definition.artifactDigest !== needed.artifactDigest),
+      )
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const now = this.config.clock();
+    const candidate =
+      foreignIdle.find((i) => now - i.lastUsedAt >= IDLE_EVICT_MS) ?? foreignIdle[0];
+    if (!candidate) return false;
+    this.instances.delete(candidate.handle.id);
     try {
+      await this.execution.terminate(candidate.handle, 2_000);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  private async safeDispatch(): Promise<void> {
+    try {
+      await this.dispatchLoop();
+    } catch {
+      this.health = 'DEGRADED';
+    }
+  }
+
+  private async safeRecover(): Promise<void> {
+    try {
+      if (this.lifecycle !== 'RUNNING' && this.lifecycle !== 'DRAINING') return;
       await this.storage.recoverExpired(50);
+      await this.storage.purgeTerminal(MAX_TERMINAL_RETAIN);
+      // Evict long-idle workers
+      const now = this.config.clock();
+      for (const [id, inst] of this.instances) {
+        if (!inst.busy && now - inst.lastUsedAt > IDLE_EVICT_MS * 2) {
+          this.instances.delete(id);
+          await this.execution.terminate(inst.handle, 1_000).catch(() => undefined);
+        }
+      }
     } catch {
       this.health = 'DEGRADED';
       this.backpressure.forceClose();
     }
   }
 
-  private async dispatchLoop(): Promise<void> {
-    if (this.dispatching) return;
-    if (this.lifecycle !== 'RUNNING' && this.lifecycle !== 'DRAINING') return;
-    this.dispatching = true;
+  private async safeOptimize(): Promise<void> {
     try {
-      while (true) {
-        const idle = [...this.instances.values()].find((i) => !i.busy);
-        let instance = idle;
-        if (!instance) {
-          // Try to spawn for any pending work by peeking via claim after ensuring capacity
-          const probe = await this.storage.claim({
-            owner: this.ownerId,
-            leaseMs: this.config.queue.leaseMs,
-          });
-          if (!probe) break;
-          // Put it back conceptually by failing claim ownership — we already claimed.
-          // Better approach: ensure capacity first using active versions.
-          const def = await this.storage.getVersion(probe.worker, probe.version);
-          if (!def) {
-            await this.storage.fail(probe, {
-              code: 'UNKNOWN_WORKER',
-              message: 'Worker definition missing',
-              retryable: false,
-            });
-            continue;
-          }
-          try {
-            await this.ensureCapacity(def);
-          } catch {
-            await this.storage.fail(probe, {
-              code: 'SPAWN_FAILED',
-              message: 'Unable to spawn worker',
-              retryable: true,
-              unknownOutcome: false,
-            });
-            continue;
-          }
-          instance = [...this.instances.values()].find(
-            (i) =>
-              !i.busy &&
-              i.definition.name === def.name &&
-              i.definition.version === def.version &&
-              i.definition.artifactDigest === def.artifactDigest,
-          );
-          if (!instance) {
-            // No slot — return job to pending by failing with retry if safe, else unknown
-            await this.storage.fail(probe, {
-              code: 'NO_CAPACITY',
-              message: 'No execution capacity available',
-              retryable: true,
-            });
-            break;
-          }
-          await this.runLease(instance, probe);
-          continue;
-        }
-
-        const matchingDefs = new Set(
-          [...this.instances.values()]
-            .filter((i) => !i.busy)
-            .map((i) => i.definition.name),
-        );
-        const lease = await this.storage.claim({
-          owner: this.ownerId,
-          leaseMs: this.config.queue.leaseMs,
-          workers: [...matchingDefs],
+      if (this.lifecycle !== 'RUNNING' || !this.climber) return;
+      this.infra = await discoverInfrastructure();
+      this.budget = computeResourceBudget(this.infra, {
+        cpuTarget: 0.85,
+        memoryReserveRatio: 0.2,
+        absoluteMaxWorkers: this.config.execution.absoluteMaxWorkers,
+        minWorkers: this.config.execution.minWorkers,
+        allowOversubscription: true,
+      });
+      const counts = await this.storage.counts();
+      const pressure =
+        this.backpressure.admission === 'CLOSED' ||
+        this.health === 'FAILED' ||
+        counts.queueBytes > this.config.queue.maxOutstandingBytes * 0.9;
+      if (pressure) {
+        this.climber.vetoTo(this.config.execution.minWorkers, this.config.clock());
+        this.events.emit({
+          type: 'scaling.rolledBack',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          reason: 'safety_veto',
         });
-        if (!lease) break;
-        const target =
-          [...this.instances.values()].find(
-            (i) =>
-              !i.busy &&
-              i.definition.name === lease.worker &&
-              i.definition.version === lease.version &&
-              i.definition.artifactDigest === lease.digest,
-          ) ?? null;
-        if (!target) {
-          await this.storage.fail(lease, {
-            code: 'NO_MATCHING_INSTANCE',
-            message: 'No matching idle instance for claimed job',
-            retryable: true,
-          });
-          continue;
-        }
-        await this.runLease(target, lease);
+        return;
       }
-    } finally {
-      this.dispatching = false;
+      const proposal = this.climber.propose({
+        now: this.config.clock(),
+        throughput: this.counters.jobsCompleted / Math.max(1, (this.config.clock() % 60_000) / 1000),
+        samples: this.counters.jobsCompleted + this.counters.jobsFailed,
+        backlog: counts.pending,
+        safetyOk: this.health !== 'FAILED' && !pressure,
+      });
+      if (proposal) {
+        this.events.emit({
+          type: 'scaling.proposed',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          reason: proposal.reason,
+          data: { slots: proposal.slots },
+        });
+        this.events.emit({
+          type: 'scaling.applied',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          data: { slots: proposal.slots },
+        });
+      }
+    } catch {
+      // optimization must never crash the pool
     }
   }
 
-  private async runLease(
-    instance: ManagedInstance,
-    lease: Awaited<ReturnType<StorageAdapter['claim']>> & object,
-  ): Promise<void> {
+  private async dispatchLoop(): Promise<void> {
+    if (this.dispatchRunning || this.closing) return;
+    if (this.lifecycle !== 'RUNNING' && this.lifecycle !== 'DRAINING') return;
+    this.dispatchRunning = true;
+    try {
+      // Fill as many idle slots as possible concurrently
+      while (!this.closing) {
+        const idleSlots = this.maxWorkerSlots() - [...this.instances.values()].filter((i) => i.busy).length - this.allocating;
+        if (idleSlots <= 0) break;
+
+        const eligible = await this.storage.listEligible(32);
+        if (eligible.length === 0) break;
+
+        // Group by worker ref and apply fairness
+        const groups = new Map<string, { name: string; version: string; digest: string }>();
+        for (const job of eligible) {
+          groups.set(`${job.worker}@${job.version}#${job.digest}`, {
+            name: job.worker,
+            version: job.version,
+            digest: job.digest,
+          });
+        }
+        const ordered = this.fairness.order([...groups.values()], this.config.clock());
+        let started = 0;
+
+        for (const group of ordered) {
+          if (started >= idleSlots) break;
+          const breaker = this.breakerFor(group.name, group.version);
+          if (!breaker.allow()) continue;
+
+          let instance =
+            [...this.instances.values()].find(
+              (i) =>
+                !i.busy &&
+                i.definition.name === group.name &&
+                i.definition.version === group.version &&
+                i.definition.artifactDigest === group.digest,
+            ) ?? null;
+
+          if (!instance) {
+            const def = await this.storage.getVersion(group.name, group.version);
+            if (!def || def.artifactDigest !== group.digest) continue;
+            instance = await this.ensureCapacity(def);
+            if (!instance) continue;
+          }
+
+          // Capacity-aware claim: only claim for this exact match now that we have capacity
+          instance.busy = true;
+          const lease = await this.storage.claim({
+            owner: this.ownerId,
+            leaseMs: this.config.queue.leaseMs,
+            workerMatches: [
+              { name: group.name, version: group.version, digest: group.digest },
+            ],
+          });
+          if (!lease) {
+            instance.busy = false;
+            continue;
+          }
+
+          // Version mismatch protection
+          if (
+            lease.worker !== instance.definition.name ||
+            lease.version !== instance.definition.version ||
+            lease.digest !== instance.definition.artifactDigest
+          ) {
+            await this.storage.releaseClaim(lease);
+            instance.busy = false;
+            continue;
+          }
+
+          this.fairness.markServed(group.name, group.version, group.digest, this.config.clock());
+          const task = this.runLease(instance, lease).catch(() => undefined);
+          this.inflight.add(task);
+          void task.finally(() => this.inflight.delete(task));
+          started += 1;
+        }
+
+        if (started === 0) break;
+      }
+    } finally {
+      this.dispatchRunning = false;
+    }
+  }
+
+  private async runLease(instance: ManagedInstance, lease: JobLease): Promise<void> {
     instance.busy = true;
+    instance.lastUsedAt = this.config.clock();
+    const abort = new AbortController();
+    instance.abort = abort;
+    const started = this.config.clock();
     try {
       const marked = await this.storage.markRunning(lease);
       if (!marked) {
         this.counters.leaseLost += 1;
+        this.events.emit({
+          type: 'lease.lost',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          data: { jobId: lease.jobId },
+        });
         return;
       }
 
+      let leaseLost = false;
       const renewTimer = setInterval(() => {
-        void this.storage.renew(lease, this.config.queue.leaseMs).then((ok) => {
-          if (!ok) this.counters.leaseLost += 1;
-        });
+        void this.storage
+          .renew(lease, this.config.queue.leaseMs)
+          .then((ok) => {
+            if (!ok && !leaseLost) {
+              leaseLost = true;
+              this.counters.leaseLost += 1;
+              abort.abort();
+              void this.execution.terminate(instance.handle, 1_000).catch(() => undefined);
+              this.events.emit({
+                type: 'lease.lost',
+                at: this.config.clock(),
+                namespace: this.config.namespace,
+                data: { jobId: lease.jobId },
+              });
+            }
+          })
+          .catch(() => {
+            // contain renew failures
+          });
       }, this.config.queue.renewIntervalMs);
       renewTimer.unref?.();
 
       let outcome;
       try {
-        outcome = await this.execution.execute(instance.handle, lease, {
-          maxPayloadBytes: this.config.queue.maxPayloadBytes,
-          maxResultBytes: this.config.queue.maxResultBytes,
-          maxLogBytes: this.config.execution.maxLogBytes,
-          startupTimeoutMs: this.config.execution.startupTimeoutMs,
-          taskTimeoutMs: this.config.execution.taskTimeoutMs,
-        });
+        if (abort.signal.aborted) {
+          outcome = {
+            kind: 'cancelled' as const,
+            error: { code: 'LEASE_LOST', message: 'Lease lost before execution' },
+            durationMs: 0,
+          };
+        } else {
+          outcome = await this.execution.execute(instance.handle, lease, {
+            maxPayloadBytes: this.config.queue.maxPayloadBytes,
+            maxResultBytes: this.config.queue.maxResultBytes,
+            maxLogBytes: this.config.execution.maxLogBytes,
+            startupTimeoutMs: this.config.execution.startupTimeoutMs,
+            taskTimeoutMs: this.config.execution.taskTimeoutMs,
+          });
+        }
       } finally {
         clearInterval(renewTimer);
+      }
+
+      if (leaseLost || abort.signal.aborted) {
+        // Do not commit results after lease loss
+        this.profiler.record(lease.worker, lease.version, {
+          wallMs: this.config.clock() - started,
+          success: false,
+        });
+        return;
       }
 
       if (outcome.kind === 'completed') {
@@ -604,41 +942,67 @@ export class AdaptiveWorkerPool {
           this.counters.leaseLost += 1;
         } else {
           this.counters.jobsCompleted += 1;
-          if (commit.job) this.notifyWaiters(commit.job);
+          this.breakerFor(lease.worker, lease.version).success();
+          this.profiler.record(lease.worker, lease.version, {
+            wallMs: outcome.durationMs,
+            success: true,
+          });
+          if (commit.job) {
+            this.notifyWaiters(commit.job);
+            this.events.emit({
+              type: 'job.completed',
+              at: this.config.clock(),
+              namespace: this.config.namespace,
+              data: { jobId: commit.job.id },
+            });
+          }
         }
         return;
       }
 
-      if (outcome.kind === 'failed') {
+      if (outcome.kind === 'failed' || outcome.kind === 'cancelled') {
         const commit = await this.storage.fail(lease, {
           code: outcome.error.code,
           message: outcome.error.message,
-          retryable: outcome.error.retryable,
+          retryable: outcome.kind === 'failed' ? outcome.error.retryable : false,
         });
-        if (commit.committed && commit.job) {
-          if (isTerminalJob(commit.job.status)) {
-            this.counters.jobsFailed += 1;
-            this.notifyWaiters(commit.job);
-          }
+        this.breakerFor(lease.worker, lease.version).failure();
+        this.profiler.record(lease.worker, lease.version, {
+          wallMs: outcome.durationMs,
+          success: false,
+        });
+        if (commit.committed && commit.job && isTerminalJob(commit.job.status)) {
+          this.counters.jobsFailed += 1;
+          this.notifyWaiters(commit.job);
+          this.events.emit({
+            type: 'job.failed',
+            at: this.config.clock(),
+            namespace: this.config.namespace,
+            data: { jobId: commit.job.id },
+          });
         }
-        // Business failure: keep instance (C09)
         return;
       }
 
-      // crash / timeout with unknown outcome — isolate instance
       const unknown =
-        outcome.kind === 'crashed' ||
-        (outcome.kind === 'timeout' && outcome.unknownOutcome);
+        outcome.kind === 'crashed' || (outcome.kind === 'timeout' && outcome.unknownOutcome);
       const commit = await this.storage.fail(lease, {
         code: outcome.error.code,
         message: outcome.error.message,
         retryable: false,
         unknownOutcome: unknown,
       });
+      this.breakerFor(lease.worker, lease.version).failure();
       if (commit.committed && commit.job) {
         if (commit.job.status === 'UNKNOWN_OUTCOME') this.counters.jobsUnknown += 1;
         else this.counters.jobsFailed += 1;
         this.notifyWaiters(commit.job);
+        this.events.emit({
+          type: 'job.unknown',
+          at: this.config.clock(),
+          namespace: this.config.namespace,
+          data: { jobId: commit.job.id },
+        });
       }
 
       this.instances.delete(instance.handle.id);
@@ -647,15 +1011,15 @@ export class AdaptiveWorkerPool {
       } catch {
         // ignore
       }
-      try {
-        await this.ensureCapacity(instance.definition);
-      } catch {
-        this.health = 'DEGRADED';
-      }
+      await this.ensureCapacity(instance.definition);
     } finally {
       if (this.instances.has(instance.handle.id)) {
         instance.busy = false;
+        instance.lastUsedAt = this.config.clock();
+        delete instance.abort;
       }
+      // Kick dispatcher to fill freed slot
+      void this.safeDispatch();
     }
   }
 }

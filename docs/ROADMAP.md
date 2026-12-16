@@ -4,8 +4,8 @@
 | --- | --- | --- |
 | F0 | **done** | Foundation, contracts, docs, CI, state machines |
 | F1 | **done** | MemoryAdapter, ProcessAdapter, SDK, queue, supervisor basics |
-| F2 | next | Full dynamic registry, fairness, quarantine UX, admission polish |
-| F3 | planned | SQLiteAdapter, durable leases, restart recovery |
+| F2 | **done (0.2.0)** | Concurrent dispatch, fairness, circuit breaker, artifact immutability |
+| F3 | **partial (0.2.0)** | SQLiteAdapter + recovery; Redis scaffold fail-closed |
 | F4 | planned | Infrastructure discovery, resource budget, profiler |
 | F5 | planned | Adaptive optimization + benchmarks |
 | F6 | planned | RedisAdapter |

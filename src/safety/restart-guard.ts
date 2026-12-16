@@ -10,10 +10,11 @@ export interface RestartDecision {
 interface RestartBucket {
   timestamps: number[];
   cooldownUntil: number;
+  everSpawned: boolean;
 }
 
 export class RestartGuard {
-  private readonly global: RestartBucket = { timestamps: [], cooldownUntil: 0 };
+  private readonly global: RestartBucket = { timestamps: [], cooldownUntil: 0, everSpawned: false };
   private readonly byVersion = new Map<string, RestartBucket>();
   private inFlight = new Set<string>();
 
@@ -24,6 +25,16 @@ export class RestartGuard {
 
   private key(name: string, version: string): string {
     return `${name}@${version}`;
+  }
+
+  private bucket(name: string, version: string): RestartBucket {
+    const key = this.key(name, version);
+    let bucket = this.byVersion.get(key);
+    if (!bucket) {
+      bucket = { timestamps: [], cooldownUntil: 0, everSpawned: false };
+      this.byVersion.set(key, bucket);
+    }
+    return bucket;
   }
 
   private prune(bucket: RestartBucket, now: number): void {
@@ -40,17 +51,29 @@ export class RestartGuard {
     return Math.min(this.config.maxBackoffMs, exp + jitter);
   }
 
-  authorize(name: string, version: string): RestartDecision {
+  hasHistory(name: string, version: string): boolean {
+    return this.bucket(name, version).everSpawned;
+  }
+
+  /**
+   * Authorize a spawn. First-ever spawn for a version bypasses restart budget.
+   * Subsequent spawns (including after all instances died) consume the budget.
+   */
+  authorize(name: string, version: string, opts: { existingInstances: number } = { existingInstances: 0 }): RestartDecision {
     const now = this.clock();
     const key = this.key(name, version);
     if (this.inFlight.has(key)) {
       return { allowed: false, reason: 'restart_in_flight', backoffMs: 0 };
     }
 
-    const bucket = this.byVersion.get(key) ?? { timestamps: [], cooldownUntil: 0 };
-    this.byVersion.set(key, bucket);
+    const bucket = this.bucket(name, version);
     this.prune(bucket, now);
     this.prune(this.global, now);
+
+    const isFirstEver = !bucket.everSpawned && opts.existingInstances === 0;
+    if (isFirstEver) {
+      return { allowed: true, reason: 'first_spawn', backoffMs: 0 };
+    }
 
     if (now < bucket.cooldownUntil || now < this.global.cooldownUntil) {
       return {
@@ -75,15 +98,23 @@ export class RestartGuard {
     this.inFlight.add(this.key(name, version));
   }
 
+  /** Record a successful first spawn without consuming restart budget. */
+  markSpawned(name: string, version: string): void {
+    const bucket = this.bucket(name, version);
+    bucket.everSpawned = true;
+    this.inFlight.delete(this.key(name, version));
+  }
+
   commit(name: string, version: string, backoffMs: number): void {
     const now = this.clock();
     const key = this.key(name, version);
     this.inFlight.delete(key);
-    const bucket = this.byVersion.get(key) ?? { timestamps: [], cooldownUntil: 0 };
+    const bucket = this.bucket(name, version);
+    bucket.everSpawned = true;
     bucket.timestamps.push(now);
     bucket.cooldownUntil = now + backoffMs;
-    this.byVersion.set(key, bucket);
     this.global.timestamps.push(now);
+    this.global.everSpawned = true;
     this.global.cooldownUntil = now + Math.min(backoffMs, this.config.initialBackoffMs);
   }
 

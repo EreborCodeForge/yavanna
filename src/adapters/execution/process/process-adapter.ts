@@ -262,22 +262,6 @@ export class ProcessAdapter implements ExecutionAdapter {
       ...(job.idempotencyKey !== undefined ? { idempotencyKey: job.idempotencyKey } : {}),
     };
 
-    try {
-      await this.send(live, executeMsg);
-    } catch (err) {
-      live.busy = false;
-      live.state = 'unhealthy';
-      return {
-        kind: 'crashed',
-        error: {
-          code: 'IPC_SEND_FAILED',
-          message: err instanceof Error ? err.message : 'IPC send failed',
-        },
-        durationMs: Date.now() - started,
-        unknownOutcome: true,
-      };
-    }
-
     return await new Promise<ExecutionOutcome>((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -344,8 +328,26 @@ export class ProcessAdapter implements ExecutionAdapter {
         resolve(outcome);
       };
 
+      // Attach listeners before send to avoid missing immediate crash/exit races.
       live.child.on('message', onMessage);
       live.child.once('exit', onExit);
+
+      if (live.child.exitCode !== null || live.child.signalCode !== null) {
+        onExit(live.child.exitCode);
+        return;
+      }
+
+      void this.send(live, executeMsg).catch((err) => {
+        finish({
+          kind: 'crashed',
+          error: {
+            code: 'IPC_SEND_FAILED',
+            message: err instanceof Error ? err.message : 'IPC send failed',
+          },
+          durationMs: Date.now() - started,
+          unknownOutcome: true,
+        });
+      });
     });
   }
 

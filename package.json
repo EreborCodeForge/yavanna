@@ -1,6 +1,6 @@
 {
   "name": "@ereborcodeforge/yavanna",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Adaptive, resilient worker pool for Node.js — AdaptiveWorkerPool by Erebor Code Forge",
   "license": "MIT",
   "type": "module",
@@ -21,7 +21,20 @@
       "import": "./dist/adapters/storage/memory/index.js",
       "require": "./dist/adapters/storage/memory/index.cjs"
     },
+    "./sqlite": {
+      "types": "./dist/adapters/storage/sqlite/index.d.ts",
+      "import": "./dist/adapters/storage/sqlite/index.js",
+      "require": "./dist/adapters/storage/sqlite/index.js"
+    },
+    "./thread": {
+      "types": "./dist/adapters/execution/thread/index.d.ts",
+      "import": "./dist/adapters/execution/thread/index.js",
+      "require": "./dist/adapters/execution/thread/index.js"
+    },
     "./package.json": "./package.json"
+  },
+  "optionalDependencies": {
+    "redis": "^4.7.0"
   },
   "files": [
     "dist",
@@ -35,7 +48,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "vitest run",
+    "test": "vitest run && npm run test:sqlite",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
@@ -43,6 +56,7 @@
     "test:chaos": "vitest run tests/chaos",
     "test:security": "vitest run tests/security",
     "test:packaging": "vitest run tests/packaging",
+    "test:sqlite": "npm run build && node scripts/test-sqlite.mjs",
     "test:coverage": "vitest run --coverage",
     "benchmark": "node benchmarks/runner.mjs",
     "prepack": "npm run build",

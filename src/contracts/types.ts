@@ -140,11 +140,19 @@ export interface JobLease {
   readonly timeoutMs: number;
 }
 
+export interface WorkerMatch {
+  readonly name: string;
+  readonly version?: string;
+  readonly digest?: string;
+}
+
 export interface ClaimRequest {
   readonly owner: string;
   readonly leaseMs: number;
   readonly limit?: number;
+  /** Match by worker name only (legacy). Prefer workerMatches for version/digest. */
   readonly workers?: readonly string[];
+  readonly workerMatches?: readonly WorkerMatch[];
 }
 
 export interface CommitResult {

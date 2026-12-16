@@ -28,7 +28,7 @@ export interface SupervisionConfig {
 }
 
 export interface ExecutionConfig {
-  readonly adapter?: 'process' | ExecutionAdapter;
+  readonly adapter?: 'process' | 'thread' | ExecutionAdapter;
   readonly minWorkers: number;
   readonly maxWorkers: number | 'auto';
   readonly absoluteMaxWorkers: number;
@@ -50,7 +50,9 @@ export interface SafetyConfig {
 export interface AdaptiveWorkerPoolOptions {
   readonly namespace?: string;
   readonly storage?: StorageAdapter;
-  readonly execution?: Partial<ExecutionConfig> & { readonly adapter?: 'process' | ExecutionAdapter };
+  readonly execution?: Partial<ExecutionConfig> & {
+    readonly adapter?: 'process' | 'thread' | ExecutionAdapter;
+  };
   readonly queue?: Partial<QueueConfig>;
   readonly backpressure?: Partial<BackpressureConfig>;
   readonly supervision?: Partial<SupervisionConfig>;
