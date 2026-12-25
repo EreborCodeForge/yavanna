@@ -1,6 +1,6 @@
 {
   "name": "@ereborcodeforge/yavanna",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Adaptive, resilient worker pool for Node.js — AdaptiveWorkerPool by Erebor Code Forge",
   "license": "MIT",
   "type": "module",
@@ -24,12 +24,17 @@
     "./sqlite": {
       "types": "./dist/adapters/storage/sqlite/index.d.ts",
       "import": "./dist/adapters/storage/sqlite/index.js",
-      "require": "./dist/adapters/storage/sqlite/index.js"
+      "require": "./dist/adapters/storage/sqlite/index.cjs"
+    },
+    "./redis": {
+      "types": "./dist/adapters/storage/redis/index.d.ts",
+      "import": "./dist/adapters/storage/redis/index.js",
+      "require": "./dist/adapters/storage/redis/index.cjs"
     },
     "./thread": {
       "types": "./dist/adapters/execution/thread/index.d.ts",
       "import": "./dist/adapters/execution/thread/index.js",
-      "require": "./dist/adapters/execution/thread/index.js"
+      "require": "./dist/adapters/execution/thread/index.cjs"
     },
     "./package.json": "./package.json"
   },
@@ -56,7 +61,8 @@
     "test:chaos": "vitest run tests/chaos",
     "test:security": "vitest run tests/security",
     "test:packaging": "vitest run tests/packaging",
-    "test:sqlite": "npm run build && node scripts/test-sqlite.mjs",
+    "test:sqlite": "npm run build && node scripts/test-sqlite.mjs && node scripts/test-sqlite-crash.mjs",
+    "test:redis": "npm run build && node scripts/test-redis-multinode.mjs",
     "test:coverage": "vitest run --coverage",
     "benchmark": "node benchmarks/runner.mjs",
     "prepack": "npm run build",

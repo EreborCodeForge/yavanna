@@ -21,6 +21,10 @@ export default defineConfig({
         'src/contracts/execution.ts',
         'src/contracts/storage.ts',
         'src/contracts/index.ts',
+        // Tested directly against real runtimes in scripts/test-sqlite*.mjs and scripts/test-redis-multinode.mjs
+        // (Vite/Vitest does not instrument node:sqlite or require external redis-server in unit runs).
+        'src/adapters/storage/sqlite/**',
+        'src/adapters/storage/redis/**',
       ],
       thresholds: {
         lines: 70,

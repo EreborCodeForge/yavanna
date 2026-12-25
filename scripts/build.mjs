@@ -38,6 +38,9 @@ await esbuild.build({
 const publicEntries = [
   { in: 'index.js', out: 'index.cjs' },
   { in: 'adapters/storage/memory/index.js', out: 'adapters/storage/memory/index.cjs' },
+  { in: 'adapters/storage/sqlite/index.js', out: 'adapters/storage/sqlite/index.cjs' },
+  { in: 'adapters/storage/redis/index.js', out: 'adapters/storage/redis/index.cjs' },
+  { in: 'adapters/execution/thread/index.js', out: 'adapters/execution/thread/index.cjs' },
 ];
 
 for (const entry of publicEntries) {

@@ -41,6 +41,63 @@ export type InstanceState =
   | 'TERMINATING'
   | 'TERMINATED';
 
+export type SpawnReason =
+  | 'INITIAL'
+  | 'SCALE_UP'
+  | 'IDLE_REPLACEMENT'
+  | 'VERSION_UPDATE'
+  | 'CRASH_RECOVERY'
+  | 'TIMEOUT_RECOVERY'
+  | 'HEALTH_RECOVERY';
+
+export type QuarantinePendingPolicy = 'dead-letter' | 'wait';
+
+export interface QuarantineOptions {
+  readonly pendingJobs?: QuarantinePendingPolicy;
+  readonly reason: string;
+  readonly batchLimit?: number;
+  readonly waitTtlMs?: number;
+}
+
+export interface QuarantineResult {
+  readonly quarantined: boolean;
+  readonly previousState: WorkerVersionState | null;
+  readonly reconciledJobs: readonly JobRecord[];
+  readonly remaining: number;
+}
+
+export interface ReconcileResult {
+  readonly reconciledJobs: readonly JobRecord[];
+  readonly remaining: number;
+}
+
+export interface RestartBudgetState {
+  readonly globalTimestamps: readonly number[];
+  readonly globalCooldownUntil: number;
+  readonly versions: Readonly<
+    Record<
+      string,
+      {
+        readonly timestamps: readonly number[];
+        readonly cooldownUntil: number;
+        readonly everSpawned: boolean;
+        readonly consecutiveStartupFailures: number;
+      }
+    >
+  >;
+}
+
+export interface NodeSession {
+  readonly nodeId: string;
+  readonly namespace: string;
+  readonly startedAt: number;
+  readonly lastHeartbeatAt: number;
+  readonly expiresAt: number;
+  readonly workers: readonly WorkerRef[];
+  readonly maxWorkers: number;
+  readonly activeWorkers: number;
+}
+
 export interface WorkerRef {
   readonly name: string;
   readonly version: string;
@@ -90,6 +147,9 @@ export interface JobReceipt {
   readonly acceptedAt: number;
   readonly idempotencyKey?: string;
   readonly duplicate: boolean;
+  readonly admissionMode?: AdmissionMode;
+  readonly admissionTransitioned?: boolean;
+  readonly previousAdmissionMode?: AdmissionMode;
 }
 
 export interface JobFailure {
@@ -147,6 +207,7 @@ export interface WorkerMatch {
 }
 
 export interface ClaimRequest {
+  readonly namespace?: string;
   readonly owner: string;
   readonly leaseMs: number;
   readonly limit?: number;
@@ -213,6 +274,27 @@ export interface PoolMetrics {
   workerRestarts: number;
   leaseLost: number;
   backpressureEvents: number;
+  // Extended counters (F07)
+  workersCreated: number;
+  workersTerminated: number;
+  workersEvicted: number;
+  workersRestarted: number;
+  restartAttempts: number;
+  restartDenied: number;
+  startupFailures: number;
+  workersCrashed: number;
+  workersTimedOut: number;
+  workersQuarantined: number;
+  scaleUpEvents: number;
+  scaleDownEvents: number;
+  backpressureTransitions: number;
+  admissionRejected: number;
+  queueHardLimitRejected: number;
+  watermarkRejected: number;
+  jobTerminalByStatus: Record<
+    'COMPLETED' | 'FAILED' | 'DEAD_LETTER' | 'CANCELLED' | 'UNKNOWN_OUTCOME',
+    number
+  >;
 }
 
 export type Clock = () => number;

@@ -4,23 +4,47 @@ export type PoolEventType =
   | 'pool.closed'
   | 'worker.registered'
   | 'worker.quarantined'
+  | 'worker.resumed'
+  | 'worker.created'
+  | 'worker.terminated'
+  | 'worker.evicted'
+  | 'worker.restarted'
+  | 'worker.startupFailed'
   | 'job.accepted'
   | 'job.completed'
   | 'job.failed'
   | 'job.unknown'
+  | 'job.deadLettered'
+  | 'job.cancelled'
+  | 'job.replayed'
   | 'backpressure.enabled'
+  | 'backpressure.disabled'
+  | 'backpressure.transition'
+  | 'quarantine.reconciled'
   | 'scaling.proposed'
   | 'scaling.applied'
   | 'scaling.rolledBack'
   | 'recovery.started'
+  | 'recovery.completed'
   | 'circuit.opened'
-  | 'lease.lost';
+  | 'lease.lost'
+  | 'node.heartbeat'
+  | 'node.disconnected';
 
 export interface PoolEvent {
   readonly type: PoolEventType;
   readonly at: number;
   readonly namespace: string;
   readonly reason?: string;
+  readonly cause?: string;
+  readonly worker?: string;
+  readonly version?: string;
+  readonly digest?: string;
+  readonly jobId?: string;
+  readonly attempt?: number;
+  readonly instanceId?: string;
+  readonly oldState?: string;
+  readonly newState?: string;
   readonly data?: Readonly<Record<string, string | number | boolean>>;
 }
 
@@ -31,7 +55,7 @@ export class EventBus {
   private readonly recent: PoolEvent[] = [];
   private readonly maxRecent: number;
 
-  constructor(maxRecent = 200) {
+  constructor(maxRecent = 500) {
     this.maxRecent = maxRecent;
   }
 

@@ -24,6 +24,7 @@ export interface YavannaErrorOptions {
   readonly message: string;
   readonly retryable?: boolean;
   readonly retryAfterMs?: number;
+  readonly detail?: string;
   readonly cause?: unknown;
 }
 
@@ -31,6 +32,7 @@ export class YavannaError extends Error {
   readonly code: YavannaErrorCode;
   readonly retryable: boolean;
   readonly retryAfterMs?: number;
+  readonly detail?: string;
 
   constructor(options: YavannaErrorOptions) {
     super(options.message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -40,15 +42,22 @@ export class YavannaError extends Error {
     if (options.retryAfterMs !== undefined) {
       this.retryAfterMs = options.retryAfterMs;
     }
+    if (options.detail !== undefined) {
+      this.detail = options.detail;
+    }
   }
 }
 
-export function queueFull(retryAfterMs?: number): YavannaError {
+export function queueFull(retryAfterMs?: number, detail?: string): YavannaError {
   return new YavannaError({
     code: 'QUEUE_FULL',
-    message: 'Job queue capacity exceeded',
+    message:
+      detail === 'watermark'
+        ? 'Job queue high watermark exceeded (backpressure active)'
+        : 'Job queue capacity exceeded',
     retryable: true,
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(detail !== undefined ? { detail } : {}),
   });
 }
 
@@ -162,5 +171,14 @@ export function jobTimeout(jobId: string, timeoutMs: number): YavannaError {
     code: 'JOB_TIMEOUT',
     message: `Job ${jobId} exceeded timeout of ${timeoutMs}ms`,
     retryable: false,
+  });
+}
+
+export function admissionUnknown(message: string, cause?: unknown): YavannaError {
+  return new YavannaError({
+    code: 'ADMISSION_UNKNOWN',
+    message,
+    retryable: true,
+    cause,
   });
 }

@@ -21,23 +21,28 @@ import {
   type WorkerToControlMessage,
 } from './ipc.js';
 
-function moduleDirname(): string {
-  // Support both ESM source and the dual CJS bundle (where __filename exists).
-  const filename =
-    typeof __filename !== 'undefined'
-      ? __filename
-      : fileURLToPath(import.meta.url);
-  return path.dirname(filename);
+function moduleFilename(): string {
+  // Prefer import.meta.url in ESM (even under `node -e` where global __filename is '[eval]').
+  if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+    return fileURLToPath(import.meta.url);
+  }
+  if (typeof __filename === 'string' && path.isAbsolute(__filename)) {
+    return __filename;
+  }
+  return path.join(process.cwd(), 'index.js');
 }
 
-const requireFromHere = createRequire(
-  typeof __filename !== 'undefined' ? __filename : fileURLToPath(import.meta.url),
-);
+function moduleDirname(): string {
+  return path.dirname(moduleFilename());
+}
+
+const requireFromHere = createRequire(moduleFilename());
 
 function resolveBootstrapPath(): string {
   // Prefer compiled/copied bootstrap next to this module; fall back to src during tests.
   const candidates = [
     path.join(moduleDirname(), 'worker-bootstrap.cjs'),
+    path.join(moduleDirname(), 'adapters/execution/process/worker-bootstrap.cjs'),
     path.join(process.cwd(), 'src/adapters/execution/process/worker-bootstrap.cjs'),
     path.join(process.cwd(), 'dist/adapters/execution/process/worker-bootstrap.cjs'),
   ];
@@ -141,7 +146,13 @@ export class ProcessAdapter implements ExecutionAdapter {
       live.state = 'unhealthy';
     });
 
-    await this.handshake(live, limits.startupTimeoutMs);
+    try {
+      await this.handshake(live, limits.startupTimeoutMs);
+    } catch (err) {
+      await this.forceKill(live).catch(() => undefined);
+      this.instances.delete(id);
+      throw err;
+    }
     return handle;
   }
 
@@ -213,6 +224,7 @@ export class ProcessAdapter implements ExecutionAdapter {
     instance: InstanceHandle,
     job: JobLease,
     limits: ResourceLimits,
+    signal?: AbortSignal,
   ): Promise<ExecutionOutcome> {
     const live = this.instances.get(instance.id);
     if (!live || live.state === 'terminated') {
@@ -262,62 +274,23 @@ export class ProcessAdapter implements ExecutionAdapter {
       ...(job.idempotencyKey !== undefined ? { idempotencyKey: job.idempotencyKey } : {}),
     };
 
+    if (signal?.aborted) {
+      live.busy = false;
+      live.state = 'unhealthy';
+      return {
+        kind: 'cancelled',
+        error: { code: 'JOB_CANCELLED', message: 'Job execution aborted by control plane' },
+        durationMs: 0,
+      };
+    }
+
     return await new Promise<ExecutionOutcome>((resolve) => {
       let settled = false;
-      const timer = setTimeout(() => {
-        void this.forceKill(live).finally(() => {
-          finish({
-            kind: 'timeout',
-            error: { code: 'JOB_TIMEOUT', message: `Job exceeded ${timeoutMs}ms` },
-            durationMs: Date.now() - started,
-            unknownOutcome: true,
-          });
-        });
-      }, timeoutMs + 250);
-
-      const onMessage = (raw: unknown) => {
-        if (estimateMessageBytes(raw) > this.maxMessageBytes) {
-          void this.forceKill(live).finally(() => {
-            finish({
-              kind: 'crashed',
-              error: { code: 'IPC_MESSAGE_TOO_LARGE', message: 'Worker response too large' },
-              durationMs: Date.now() - started,
-              unknownOutcome: true,
-            });
-          });
-          return;
-        }
-        const parsed = parseWorkerMessage(raw);
-        if (!parsed) {
-          void this.forceKill(live).finally(() => {
-            finish({
-              kind: 'crashed',
-              error: { code: 'INVALID_IPC', message: 'Invalid worker IPC message' },
-              durationMs: Date.now() - started,
-              unknownOutcome: true,
-            });
-          });
-          return;
-        }
-        this.handleWorkerMessage(live, job, parsed, started, limits, finish);
-      };
-
-      const onExit = (code: number | null) => {
-        finish({
-          kind: 'crashed',
-          error: {
-            code: 'WORKER_EXIT',
-            message: `Worker exited unexpectedly with code ${code}`,
-          },
-          durationMs: Date.now() - started,
-          unknownOutcome: true,
-        });
-      };
-
       const finish = (outcome: ExecutionOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         live.child.off('message', onMessage);
         live.child.off('exit', onExit);
         live.busy = false;
@@ -328,12 +301,75 @@ export class ProcessAdapter implements ExecutionAdapter {
         resolve(outcome);
       };
 
+      const onAbort = () => {
+        // Fix primary cause before terminating so secondary exit does not overwrite it.
+        live.state = 'unhealthy';
+        finish({
+          kind: 'cancelled',
+          error: { code: 'JOB_CANCELLED', message: 'Job execution aborted by control plane' },
+          durationMs: Date.now() - started,
+        });
+        void this.send(live, { v: 1, type: 'cancel', jobId: job.jobId }).catch(() => undefined);
+      };
+
+      const timer = setTimeout(() => {
+        // Fix primary cause JOB_TIMEOUT before SIGKILL triggers secondary `exit` (F05).
+        live.state = 'unhealthy';
+        finish({
+          kind: 'timeout',
+          error: { code: 'JOB_TIMEOUT', message: `Job exceeded ${timeoutMs}ms` },
+          durationMs: Date.now() - started,
+          unknownOutcome: true,
+        });
+        void this.forceKill(live);
+      }, timeoutMs + 250);
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const onMessage = (raw: unknown) => {
+        if (estimateMessageBytes(raw) > this.maxMessageBytes) {
+          live.state = 'unhealthy';
+          finish({
+            kind: 'crashed',
+            error: { code: 'IPC_MESSAGE_TOO_LARGE', message: 'Worker response too large' },
+            durationMs: Date.now() - started,
+            unknownOutcome: true,
+          });
+          void this.forceKill(live);
+          return;
+        }
+        const parsed = parseWorkerMessage(raw);
+        if (!parsed) {
+          live.state = 'unhealthy';
+          finish({
+            kind: 'crashed',
+            error: { code: 'INVALID_IPC', message: 'Invalid worker IPC message' },
+            durationMs: Date.now() - started,
+            unknownOutcome: true,
+          });
+          void this.forceKill(live);
+          return;
+        }
+        this.handleWorkerMessage(live, job, parsed, started, limits, finish);
+      };
+
+      const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
+        finish({
+          kind: 'crashed',
+          error: {
+            code: 'WORKER_EXIT',
+            message: `Worker exited unexpectedly with code ${code}${sig ? ` signal ${sig}` : ''}`,
+          },
+          durationMs: Date.now() - started,
+          unknownOutcome: true,
+        });
+      };
+
       // Attach listeners before send to avoid missing immediate crash/exit races.
       live.child.on('message', onMessage);
       live.child.once('exit', onExit);
 
       if (live.child.exitCode !== null || live.child.signalCode !== null) {
-        onExit(live.child.exitCode);
+        onExit(live.child.exitCode, live.child.signalCode);
         return;
       }
 
@@ -399,6 +435,18 @@ export class ProcessAdapter implements ExecutionAdapter {
         kind: 'completed',
         result: parsed.result,
         durationMs: Date.now() - started,
+        ...(parsed.execWallUs !== undefined ? { execDurationMs: parsed.execWallUs / 1000 } : {}),
+        ...(parsed.cpuTimeUs !== undefined ? { cpuTimeUs: parsed.cpuTimeUs } : {}),
+      });
+      return;
+    }
+    if (parsed.error.code === 'JOB_TIMEOUT') {
+      finish({
+        kind: 'timeout',
+        error: { code: 'JOB_TIMEOUT', message: parsed.error.message },
+        durationMs: Date.now() - started,
+        unknownOutcome: true,
+        ...(parsed.cpuTimeUs !== undefined ? { cpuTimeUs: parsed.cpuTimeUs } : {}),
       });
       return;
     }
@@ -406,6 +454,8 @@ export class ProcessAdapter implements ExecutionAdapter {
       kind: 'failed',
       error: parsed.error,
       durationMs: Date.now() - started,
+      ...(parsed.execWallUs !== undefined ? { execDurationMs: parsed.execWallUs / 1000 } : {}),
+      ...(parsed.cpuTimeUs !== undefined ? { cpuTimeUs: parsed.cpuTimeUs } : {}),
     });
   }
 

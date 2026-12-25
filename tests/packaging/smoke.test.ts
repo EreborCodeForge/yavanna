@@ -16,6 +16,7 @@ describe('packaging surface', () => {
     expect(pkg.exports['.']).toBeTruthy();
     expect(pkg.exports['./memory']).toBeTruthy();
     expect(pkg.exports['./sqlite']).toBeTruthy();
+    expect(pkg.exports['./redis']).toBeTruthy();
     expect(pkg.exports['./thread']).toBeTruthy();
   });
 });

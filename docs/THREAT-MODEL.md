@@ -26,7 +26,13 @@
 | Stale result commit | Lease token + generation fencing |
 | Secret leakage to workers | Env allowlist; no core credential inheritance |
 | Silent data loss on storage failure | Fail-closed admission (C05) |
+| Orphan jobs on quarantined worker | Atomic `quarantineVersion` + `reconcileQuarantined` to `DEAD_LETTER` (`WORKER_QUARANTINED`) without consuming attempts |
+| Backpressure race / split-brain | Atomic watermark hysteresis stored inside storage adapter per namespace |
+| Unbounded oversubscription / OOM | `ResourceGovernor` clamps numeric and `auto` concurrency to `safeConcurrencyCeiling` (memory headroom, RSS, `pids.max`, cgroup quota) |
+| Cross-node artifact mismatch | Nodes only claim `(worker, version)` whose locally loaded digest matches the registry |
+| Redis key eviction / volatile loss | Optional startup inspection of `appendonly` and `maxmemory-policy` (`durability.requireAof` / `requireNoEviction`) |
+| `KEYS`/`SCAN` stall on Redis | Strictly forbidden; all indexing uses bounded Hash/Set/ZSet structures and atomic Lua scripts |
 
-## Out of scope (F1)
+## Out of scope (0.3.0)
 
-Hard multi-tenant sandbox, hostile binary handlers, network-facing artifact upload.
+Hard multi-tenant sandbox, hostile binary handlers, network-facing artifact upload, and automatic Redis Cluster failover.

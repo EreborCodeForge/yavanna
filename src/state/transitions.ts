@@ -17,12 +17,12 @@ const POOL_TRANSITIONS: Record<PoolLifecycleState, readonly PoolLifecycleState[]
 };
 
 const JOB_TRANSITIONS: Record<JobStatus, readonly JobStatus[]> = {
-  PENDING: ['LEASED', 'CANCELLED'],
-  LEASED: ['RUNNING', 'PENDING', 'UNKNOWN_OUTCOME', 'CANCELLED'],
+  PENDING: ['LEASED', 'CANCELLED', 'DEAD_LETTER'],
+  LEASED: ['RUNNING', 'PENDING', 'UNKNOWN_OUTCOME', 'CANCELLED', 'DEAD_LETTER'],
   RUNNING: ['COMPLETED', 'FAILED', 'RETRY_WAIT', 'UNKNOWN_OUTCOME', 'CANCELLED'],
   COMPLETED: [],
   FAILED: [],
-  RETRY_WAIT: ['PENDING', 'DEAD_LETTER'],
+  RETRY_WAIT: ['PENDING', 'DEAD_LETTER', 'CANCELLED'],
   UNKNOWN_OUTCOME: [],
   DEAD_LETTER: [],
   CANCELLED: [],
@@ -36,7 +36,7 @@ const WORKER_TRANSITIONS: Record<WorkerVersionState, readonly WorkerVersionState
   DRAINING: ['RETIRED', 'QUARANTINED'],
   RETIRED: [],
   REJECTED: [],
-  QUARANTINED: ['RETIRED'],
+  QUARANTINED: ['READY', 'ACTIVE', 'RETIRED'],
 };
 
 const INSTANCE_TRANSITIONS: Record<InstanceState, readonly InstanceState[]> = {

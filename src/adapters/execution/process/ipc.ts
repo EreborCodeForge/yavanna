@@ -27,6 +27,8 @@ export type WorkerToControlMessage =
       readonly leaseToken: string;
       readonly generation: number;
       readonly result: JsonValue;
+      readonly cpuTimeUs?: number;
+      readonly execWallUs?: number;
     }
   | {
       readonly v: 1;
@@ -35,6 +37,8 @@ export type WorkerToControlMessage =
       readonly leaseToken: string;
       readonly generation: number;
       readonly error: { readonly code: string; readonly message: string; readonly retryable: boolean };
+      readonly cpuTimeUs?: number;
+      readonly execWallUs?: number;
     }
   | {
       readonly v: 1;
@@ -71,6 +75,12 @@ export function parseWorkerMessage(raw: unknown): WorkerToControlMessage | null 
         leaseToken: raw.leaseToken,
         generation: raw.generation,
         result: raw.result,
+        ...(typeof raw.cpuTimeUs === 'number' && Number.isFinite(raw.cpuTimeUs)
+          ? { cpuTimeUs: raw.cpuTimeUs }
+          : {}),
+        ...(typeof raw.execWallUs === 'number' && Number.isFinite(raw.execWallUs) && raw.execWallUs >= 0
+          ? { execWallUs: raw.execWallUs }
+          : {}),
       };
     case 'failed': {
       if (
@@ -95,6 +105,12 @@ export function parseWorkerMessage(raw: unknown): WorkerToControlMessage | null 
           message: raw.error.message,
           retryable: raw.error.retryable,
         },
+        ...(typeof raw.cpuTimeUs === 'number' && Number.isFinite(raw.cpuTimeUs)
+          ? { cpuTimeUs: raw.cpuTimeUs }
+          : {}),
+        ...(typeof raw.execWallUs === 'number' && Number.isFinite(raw.execWallUs) && raw.execWallUs >= 0
+          ? { execWallUs: raw.execWallUs }
+          : {}),
       };
     }
     case 'log':

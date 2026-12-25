@@ -26,34 +26,51 @@ export interface InstanceHealth {
 }
 
 export type ExecutionOutcome =
-  | { readonly kind: 'completed'; readonly result: JsonValue; readonly durationMs: number }
+  | {
+      readonly kind: 'completed';
+      readonly result: JsonValue;
+      readonly durationMs: number;
+      /** In-worker handler wall time excluding IPC/event-loop round-trip overhead. */
+      readonly execDurationMs?: number;
+      readonly cpuTimeUs?: number;
+    }
   | {
       readonly kind: 'failed';
       readonly error: { readonly code: string; readonly message: string; readonly retryable: boolean };
       readonly durationMs: number;
+      readonly execDurationMs?: number;
+      readonly cpuTimeUs?: number;
     }
   | {
       readonly kind: 'crashed';
       readonly error: { readonly code: string; readonly message: string };
       readonly durationMs: number;
       readonly unknownOutcome: true;
+      readonly cpuTimeUs?: number;
     }
   | {
       readonly kind: 'timeout';
       readonly error: { readonly code: string; readonly message: string };
       readonly durationMs: number;
       readonly unknownOutcome: boolean;
+      readonly cpuTimeUs?: number;
     }
   | {
       readonly kind: 'cancelled';
       readonly error: { readonly code: string; readonly message: string };
       readonly durationMs: number;
+      readonly cpuTimeUs?: number;
     };
 
 export interface ExecutionAdapter {
   readonly capabilities: ExecutionCapabilities;
   spawn(spec: ResolvedWorkerDefinition, limits: ResourceLimits): Promise<InstanceHandle>;
-  execute(instance: InstanceHandle, job: JobLease, limits: ResourceLimits): Promise<ExecutionOutcome>;
+  execute(
+    instance: InstanceHandle,
+    job: JobLease,
+    limits: ResourceLimits,
+    signal?: AbortSignal,
+  ): Promise<ExecutionOutcome>;
   health(instance: InstanceHandle): Promise<InstanceHealth>;
   terminate(instance: InstanceHandle, deadlineMs: number): Promise<void>;
   close(): Promise<void>;

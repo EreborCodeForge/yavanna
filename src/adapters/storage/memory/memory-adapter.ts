@@ -8,11 +8,20 @@ import {
   invalidInput,
   queueFull,
   storageUnavailable,
+  unknownWorker,
   versionConflict,
+  workerUnavailable,
 } from '../../../contracts/errors.js';
 import type { JsonValue } from '../../../contracts/json.js';
-import type { AdmissionRequest, StorageAdapter, StorageHealth } from '../../../contracts/storage.js';
 import type {
+  AdmissionRequest,
+  QueueCounts,
+  StorageAdapter,
+  StorageHealth,
+  WatermarkPolicy,
+} from '../../../contracts/storage.js';
+import type {
+  AdmissionMode,
   CancelResult,
   ClaimRequest,
   Clock,
@@ -22,13 +31,19 @@ import type {
   JobReceipt,
   JobRecord,
   JobStatus,
+  NodeSession,
+  QuarantineOptions,
+  QuarantineResult,
+  ReconcileResult,
   RecoverySummary,
   RegistrationReceipt,
   ResolvedWorkerDefinition,
+  RestartBudgetState,
   WorkerRef,
   WorkerVersionState,
 } from '../../../contracts/types.js';
 import { createId } from '../../../contracts/types.js';
+import { evaluateAdmissionMode } from '../../../safety/backpressure.js';
 import { assertJobTransition, canTransitionJob, isTerminalJob } from '../../../state/transitions.js';
 
 export interface MemoryAdapterOptions {
@@ -57,6 +72,13 @@ interface MutableJob extends JobRecord {
   timeoutMs: number;
 }
 
+interface NamespaceState {
+  admissionMode: AdmissionMode;
+  watermark?: WatermarkPolicy;
+  queueBytes: number;
+  restartState?: RestartBudgetState;
+}
+
 function digestOf(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -70,10 +92,12 @@ export class MemoryAdapter implements StorageAdapter {
   private readonly maxResultBytes: number;
   private readonly versions = new Map<string, ResolvedWorkerDefinition>();
   private readonly active = new Map<string, string>();
+  private readonly quarantineReasons = new Map<string, string>();
   private readonly jobs = new Map<string, MutableJob>();
   private readonly dedup = new Map<string, string>();
+  private readonly namespaces = new Map<string, NamespaceState>();
+  private readonly nodes = new Map<string, NodeSession>();
   private chain: Promise<unknown> = Promise.resolve();
-  private queueBytes = 0;
 
   constructor(options: MemoryAdapterOptions = {}) {
     this.clock = options.clock ?? (() => Date.now());
@@ -101,12 +125,58 @@ export class MemoryAdapter implements StorageAdapter {
     }
   }
 
+  private nsState(namespace: string): NamespaceState {
+    let st = this.namespaces.get(namespace);
+    if (!st) {
+      st = { admissionMode: 'OPEN', queueBytes: 0 };
+      this.namespaces.set(namespace, st);
+    }
+    return st;
+  }
+
   private versionKey(name: string, version: string): string {
     return `${name}@${version}`;
   }
 
   private dedupKey(namespace: string, worker: string, key: string): string {
     return `${namespace}:${worker}:${key}`;
+  }
+
+  private countActive(namespace?: string): { pending: number; running: number; total: number; queueBytes: number } {
+    let pending = 0;
+    let running = 0;
+    let queueBytes = 0;
+    for (const job of this.jobs.values()) {
+      if (namespace !== undefined && job.namespace !== namespace) continue;
+      if (job.status === 'PENDING' || job.status === 'RETRY_WAIT' || job.status === 'LEASED') {
+        pending += 1;
+        queueBytes += job.payloadBytes;
+      } else if (job.status === 'RUNNING') {
+        running += 1;
+        queueBytes += job.payloadBytes;
+      }
+    }
+    return { pending, running, total: pending + running, queueBytes };
+  }
+
+  private refreshAdmission(namespace: string, policyOverride?: WatermarkPolicy): {
+    previous: AdmissionMode;
+    current: AdmissionMode;
+  } {
+    const st = this.nsState(namespace);
+    if (policyOverride) st.watermark = policyOverride;
+    const { total, queueBytes } = this.countActive(namespace);
+    st.queueBytes = queueBytes;
+    const previous = st.admissionMode;
+    st.admissionMode = evaluateAdmissionMode(
+      previous,
+      total,
+      queueBytes,
+      this.capabilities.maxPendingJobs,
+      this.capabilities.maxOutstandingBytes,
+      st.watermark,
+    );
+    return { previous, current: st.admissionMode };
   }
 
   async connect(): Promise<void> {
@@ -179,6 +249,7 @@ export class MemoryAdapter implements StorageAdapter {
       }
       this.versions.set(key, { ...def, state: 'ACTIVE' });
       this.active.set(ref.name, ref.version);
+      this.quarantineReasons.delete(key);
     });
   }
 
@@ -213,15 +284,125 @@ export class MemoryAdapter implements StorageAdapter {
       const def = this.versions.get(key);
       if (!def) throw invalidInput(`Unknown version ${name}@${version}`);
       this.versions.set(key, { ...def, state });
-      if (state !== 'ACTIVE' && this.active.get(name) === version) {
+      if (state === 'ACTIVE') {
+        this.active.set(name, version);
+        this.quarantineReasons.delete(key);
+      } else if (this.active.get(name) === version) {
         this.active.delete(name);
       }
+    });
+  }
+
+  private reconcileVersionJobs(
+    name: string,
+    version: string,
+    digest: string | undefined,
+    reason: string,
+    limit: number,
+  ): { reconciled: JobRecord[]; remaining: number } {
+    const now = this.clock();
+    const candidates = [...this.jobs.values()].filter(
+      (j) =>
+        j.worker === name &&
+        j.version === version &&
+        (digest === undefined || j.digest === digest) &&
+        (j.status === 'PENDING' || j.status === 'RETRY_WAIT' || j.status === 'LEASED'),
+    );
+    const batch = candidates.slice(0, limit);
+    const reconciled: JobRecord[] = [];
+    const touchedNamespaces = new Set<string>();
+    for (const job of batch) {
+      if (!canTransitionJob(job.status, 'DEAD_LETTER')) continue;
+      this.releaseQueueBytes(job);
+      job.status = 'DEAD_LETTER';
+      job.error = {
+        code: 'WORKER_QUARANTINED',
+        message: `Worker ${name}@${version} quarantined: ${reason}`,
+        retryable: false,
+      };
+      delete job.leaseOwner;
+      delete job.leaseToken;
+      delete job.leaseUntil;
+      job.updatedAt = now;
+      touchedNamespaces.add(job.namespace);
+      reconciled.push(this.toRecord(job));
+    }
+    for (const ns of touchedNamespaces) {
+      this.refreshAdmission(ns);
+    }
+    return { reconciled, remaining: Math.max(0, candidates.length - batch.length) };
+  }
+
+  async quarantineVersion(
+    name: string,
+    version: string,
+    options: QuarantineOptions,
+  ): Promise<QuarantineResult> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const key = this.versionKey(name, version);
+      const def = this.versions.get(key);
+      if (!def) {
+        return { quarantined: false, previousState: null, reconciledJobs: [], remaining: 0 };
+      }
+      const previousState = def.state;
+      this.versions.set(key, { ...def, state: 'QUARANTINED' });
+      this.quarantineReasons.set(key, options.reason);
+      if (this.active.get(name) === version) {
+        this.active.delete(name);
+      }
+      const policy = options.pendingJobs ?? 'dead-letter';
+      if (policy === 'wait') {
+        const remaining = [...this.jobs.values()].filter(
+          (j) =>
+            j.worker === name &&
+            j.version === version &&
+            (j.status === 'PENDING' || j.status === 'RETRY_WAIT' || j.status === 'LEASED'),
+        ).length;
+        return { quarantined: true, previousState, reconciledJobs: [], remaining };
+      }
+      const { reconciled, remaining } = this.reconcileVersionJobs(
+        name,
+        version,
+        def.artifactDigest,
+        options.reason,
+        options.batchLimit ?? 100,
+      );
+      return { quarantined: true, previousState, reconciledJobs: reconciled, remaining };
+    });
+  }
+
+  async reconcileQuarantined(limit: number): Promise<ReconcileResult> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const quarantined = [...this.versions.values()].filter((v) => v.state === 'QUARANTINED');
+      const reconciledJobs: JobRecord[] = [];
+      let remaining = 0;
+      let budget = limit;
+      for (const def of quarantined) {
+        if (budget <= 0) {
+          remaining += [...this.jobs.values()].filter(
+            (j) =>
+              j.worker === def.name &&
+              j.version === def.version &&
+              (j.status === 'PENDING' || j.status === 'RETRY_WAIT' || j.status === 'LEASED'),
+          ).length;
+          continue;
+        }
+        const reason = this.quarantineReasons.get(this.versionKey(def.name, def.version)) ?? 'quarantined';
+        const res = this.reconcileVersionJobs(def.name, def.version, def.artifactDigest, reason, budget);
+        reconciledJobs.push(...res.reconciled);
+        remaining += res.remaining;
+        budget -= res.reconciled.length;
+      }
+      return { reconciledJobs, remaining };
     });
   }
 
   async enqueue(req: AdmissionRequest): Promise<JobReceipt> {
     return this.serial(() => {
       this.ensureOpen();
+      // 1. Idempotent deduplication NEVER consumes new capacity (F04).
       if (req.idempotencyKey) {
         const dKey = this.dedupKey(req.namespace, req.worker, req.idempotencyKey);
         const existingId = this.dedup.get(dKey);
@@ -241,19 +422,66 @@ export class MemoryAdapter implements StorageAdapter {
               acceptedAt: existing.createdAt,
               idempotencyKey: req.idempotencyKey,
               duplicate: true,
+              admissionMode: this.nsState(req.namespace).admissionMode,
             };
           }
         }
       }
 
-      const pending = [...this.jobs.values()].filter(
-        (j) => j.status === 'PENDING' || j.status === 'LEASED' || j.status === 'RUNNING' || j.status === 'RETRY_WAIT',
-      ).length;
-      if (pending >= this.capabilities.maxPendingJobs) {
-        throw queueFull();
+      // 2. Atomic registry availability barrier (F02/F06).
+      const def = this.versions.get(this.versionKey(req.worker, req.version));
+      if (!def) {
+        const hasAny = [...this.versions.values()].some((v) => v.name === req.worker);
+        if (hasAny) {
+          throw workerUnavailable(req.worker, `version ${req.version} not found`);
+        }
+        throw unknownWorker(req.worker);
       }
-      if (this.queueBytes + req.payloadBytes > this.capabilities.maxOutstandingBytes) {
-        throw queueFull();
+      if (def.artifactDigest !== req.digest) {
+        throw workerUnavailable(req.worker, 'artifact_digest_mismatch');
+      }
+      if (def.state === 'QUARANTINED') {
+        throw workerUnavailable(req.worker, 'quarantined');
+      }
+      if (def.state === 'DRAINING' || def.state === 'RETIRED' || def.state === 'REJECTED') {
+        throw workerUnavailable(req.worker, `state=${def.state}`);
+      }
+
+      // 3. Atomic hard limits & watermark hysteresis (F04).
+      const st = this.nsState(req.namespace);
+      const policy = req.watermark ?? st.watermark;
+      if (req.watermark) st.watermark = req.watermark;
+      const { total, queueBytes } = this.countActive(req.namespace);
+      const previousMode = st.admissionMode;
+
+      // Hard limits are independent and never exceeded.
+      if (total >= this.capabilities.maxPendingJobs) {
+        st.admissionMode = 'CLOSED';
+        throw queueFull(250, 'hard_limit');
+      }
+      if (queueBytes + req.payloadBytes > this.capabilities.maxOutstandingBytes) {
+        st.admissionMode = 'CLOSED';
+        throw queueFull(250, 'hard_limit');
+      }
+
+      if (policy?.enforce) {
+        const currentMode = evaluateAdmissionMode(
+          previousMode,
+          total,
+          queueBytes,
+          this.capabilities.maxPendingJobs,
+          this.capabilities.maxOutstandingBytes,
+          policy,
+        );
+        if (currentMode === 'CLOSED' || currentMode === 'THROTTLED') {
+          st.admissionMode = currentMode;
+          throw queueFull(250, 'watermark');
+        }
+        // Reject if this transaction would exceed highWatermark.
+        if (total + 1 > policy.highWatermark) {
+          st.admissionMode = 'THROTTLED';
+          throw queueFull(250, 'watermark');
+        }
       }
 
       const now = this.clock();
@@ -281,10 +509,23 @@ export class MemoryAdapter implements StorageAdapter {
         timeoutMs: req.timeoutMs,
       };
       this.jobs.set(id, job);
-      this.queueBytes += req.payloadBytes;
       if (req.idempotencyKey) {
         this.dedup.set(this.dedupKey(req.namespace, req.worker, req.idempotencyKey), id);
       }
+
+      const newTotal = total + 1;
+      const newBytes = queueBytes + req.payloadBytes;
+      st.queueBytes = newBytes;
+      const nextMode = evaluateAdmissionMode(
+        previousMode,
+        newTotal,
+        newBytes,
+        this.capabilities.maxPendingJobs,
+        this.capabilities.maxOutstandingBytes,
+        policy,
+      );
+      st.admissionMode = nextMode;
+
       return {
         id,
         worker: job.worker,
@@ -294,6 +535,9 @@ export class MemoryAdapter implements StorageAdapter {
         acceptedAt: now,
         ...(req.idempotencyKey !== undefined ? { idempotencyKey: req.idempotencyKey } : {}),
         duplicate: false,
+        admissionMode: nextMode,
+        admissionTransitioned: nextMode !== previousMode,
+        ...(nextMode !== previousMode ? { previousAdmissionMode: previousMode } : {}),
       };
     });
   }
@@ -304,6 +548,7 @@ export class MemoryAdapter implements StorageAdapter {
       const now = this.clock();
       const candidates = [...this.jobs.values()]
         .filter((j) => {
+          if (req.namespace !== undefined && j.namespace !== req.namespace) return false;
           if (j.status !== 'PENDING' && j.status !== 'RETRY_WAIT') return false;
           if (j.availableAt > now) return false;
           if (req.workers && !req.workers.includes(j.worker)) return false;
@@ -318,6 +563,7 @@ export class MemoryAdapter implements StorageAdapter {
           }
           const def = this.versions.get(this.versionKey(j.worker, j.version));
           if (!def) return false;
+          if (def.artifactDigest !== j.digest) return false;
           if (def.state === 'QUARANTINED' || def.state === 'REJECTED' || def.state === 'RETIRED') {
             return false;
           }
@@ -339,14 +585,13 @@ export class MemoryAdapter implements StorageAdapter {
 
       assertJobTransition(job.status, 'LEASED');
       job.status = 'LEASED';
-      // Attempts are consumed only when execution starts (markRunning).
       job.generation += 1;
       job.leaseOwner = req.owner;
       job.leaseToken = createId('lease');
       job.leaseUntil = now + req.leaseMs;
       job.updatedAt = now;
 
-      const lease: JobLease = {
+      return {
         jobId: job.id,
         worker: job.worker,
         version: job.version,
@@ -361,7 +606,6 @@ export class MemoryAdapter implements StorageAdapter {
         ...(job.idempotencyKey !== undefined ? { idempotencyKey: job.idempotencyKey } : {}),
         ...(job.checkpoint !== undefined ? { previousCheckpoint: job.checkpoint } : {}),
       };
-      return lease;
     });
   }
 
@@ -433,6 +677,7 @@ export class MemoryAdapter implements StorageAdapter {
       delete job.leaseToken;
       delete job.leaseUntil;
       job.updatedAt = this.clock();
+      this.refreshAdmission(job.namespace);
       return { committed: true, reason: 'ok', job: this.toRecord(job) };
     });
   }
@@ -461,6 +706,7 @@ export class MemoryAdapter implements StorageAdapter {
         delete job.leaseToken;
         delete job.leaseUntil;
         job.updatedAt = now;
+        this.refreshAdmission(job.namespace);
         return { committed: true, reason: 'ok', job: this.toRecord(job) };
       }
 
@@ -487,13 +733,13 @@ export class MemoryAdapter implements StorageAdapter {
         return { committed: false, reason: 'invalid_state' };
       }
       this.releaseQueueBytes(job);
-      // Exhausted safe retries move through RETRY_WAIT -> DEAD_LETTER; direct terminal failure uses FAILED.
       job.status = 'FAILED';
       job.error = error;
       delete job.leaseOwner;
       delete job.leaseToken;
       delete job.leaseUntil;
       job.updatedAt = now;
+      this.refreshAdmission(job.namespace);
       return { committed: true, reason: 'ok', job: this.toRecord(job) };
     });
   }
@@ -514,6 +760,7 @@ export class MemoryAdapter implements StorageAdapter {
         )
         .slice(0, limit);
 
+      const touched = new Set<string>();
       for (const job of expired) {
         const wasRunning = job.status === 'RUNNING';
         if (wasRunning && job.retrySafety === 'unknown') {
@@ -526,6 +773,7 @@ export class MemoryAdapter implements StorageAdapter {
             unknownOutcome: true,
           };
           unknownOutcomes += 1;
+          touched.add(job.namespace);
         } else if (wasRunning && job.attempts >= job.maxAttempts) {
           this.releaseQueueBytes(job);
           job.status = 'DEAD_LETTER';
@@ -535,6 +783,7 @@ export class MemoryAdapter implements StorageAdapter {
             retryable: false,
           };
           deadLetters += 1;
+          touched.add(job.namespace);
         } else {
           job.status = 'PENDING';
           job.availableAt = now;
@@ -545,6 +794,7 @@ export class MemoryAdapter implements StorageAdapter {
         delete job.leaseUntil;
         job.updatedAt = now;
       }
+      for (const ns of touched) this.refreshAdmission(ns);
       return { recovered, unknownOutcomes, deadLetters };
     });
   }
@@ -558,12 +808,6 @@ export class MemoryAdapter implements StorageAdapter {
         return { cancelled: false, status: job.status, reason: 'already_terminal' };
       }
       if (job.status === 'PENDING' || job.status === 'RETRY_WAIT' || job.status === 'LEASED') {
-        if (!canTransitionJob(job.status === 'RETRY_WAIT' ? 'PENDING' : job.status, 'CANCELLED')) {
-          // RETRY_WAIT cannot go directly to CANCELLED per table — go PENDING then CANCELLED conceptually
-          if (job.status === 'RETRY_WAIT') {
-            job.status = 'PENDING';
-          }
-        }
         if (canTransitionJob(job.status, 'CANCELLED')) {
           this.releaseQueueBytes(job);
           job.status = 'CANCELLED';
@@ -571,6 +815,7 @@ export class MemoryAdapter implements StorageAdapter {
           delete job.leaseToken;
           delete job.leaseUntil;
           job.updatedAt = this.clock();
+          this.refreshAdmission(job.namespace);
           return { cancelled: true, status: 'CANCELLED' };
         }
       }
@@ -590,15 +835,23 @@ export class MemoryAdapter implements StorageAdapter {
     });
   }
 
-  async listEligible(limit = 50): Promise<readonly JobRecord[]> {
+  async listEligible(limit = 50, namespace?: string): Promise<readonly JobRecord[]> {
     return this.serial(() => {
       this.ensureOpen();
       const now = this.clock();
       return [...this.jobs.values()]
-        .filter(
-          (j) =>
-            (j.status === 'PENDING' || j.status === 'RETRY_WAIT') && j.availableAt <= now,
-        )
+        .filter((j) => {
+          if (namespace !== undefined && j.namespace !== namespace) return false;
+          if ((j.status !== 'PENDING' && j.status !== 'RETRY_WAIT') || j.availableAt > now) {
+            return false;
+          }
+          const def = this.versions.get(this.versionKey(j.worker, j.version));
+          if (!def) return false;
+          if (def.state === 'QUARANTINED' || def.state === 'REJECTED' || def.state === 'RETIRED') {
+            return false;
+          }
+          return true;
+        })
         .sort((a, b) => {
           if (b.priority !== a.priority) return b.priority - a.priority;
           return a.createdAt - b.createdAt;
@@ -626,19 +879,75 @@ export class MemoryAdapter implements StorageAdapter {
     });
   }
 
-  async counts(): Promise<{ pending: number; running: number; queueBytes: number }> {
+  async counts(namespace?: string): Promise<QueueCounts> {
     return this.serial(() => {
       this.ensureOpen();
-      let pending = 0;
-      let running = 0;
-      for (const job of this.jobs.values()) {
-        if (job.status === 'PENDING' || job.status === 'RETRY_WAIT' || job.status === 'LEASED') {
-          pending += 1;
-        } else if (job.status === 'RUNNING') {
-          running += 1;
+      const { pending, running, queueBytes } = this.countActive(namespace);
+      const mode = namespace !== undefined ? this.nsState(namespace).admissionMode : undefined;
+      return {
+        pending,
+        running,
+        queueBytes,
+        ...(mode !== undefined ? { admissionMode: mode } : {}),
+      };
+    });
+  }
+
+  async getAdmissionState(namespace: string): Promise<AdmissionMode> {
+    return this.serial(() => {
+      this.ensureOpen();
+      return this.refreshAdmission(namespace).current;
+    });
+  }
+
+  async setWatermarkPolicy(namespace: string, policy: WatermarkPolicy): Promise<void> {
+    await this.serial(() => {
+      this.ensureOpen();
+      this.refreshAdmission(namespace, policy);
+    });
+  }
+
+  async getRestartState(namespace: string): Promise<RestartBudgetState | null> {
+    return this.serial(() => {
+      this.ensureOpen();
+      return this.nsState(namespace).restartState ?? null;
+    });
+  }
+
+  async saveRestartState(namespace: string, state: RestartBudgetState): Promise<void> {
+    await this.serial(() => {
+      this.ensureOpen();
+      this.nsState(namespace).restartState = state;
+    });
+  }
+
+  async heartbeatNode(session: NodeSession): Promise<void> {
+    await this.serial(() => {
+      this.ensureOpen();
+      this.nodes.set(`${session.namespace}:${session.nodeId}`, session);
+    });
+  }
+
+  async listActiveNodes(namespace: string): Promise<readonly NodeSession[]> {
+    return this.serial(() => {
+      this.ensureOpen();
+      const now = this.clock();
+      const out: NodeSession[] = [];
+      for (const [k, s] of this.nodes) {
+        if (s.expiresAt <= now) {
+          this.nodes.delete(k);
+          continue;
         }
+        if (s.namespace === namespace) out.push(s);
       }
-      return { pending, running, queueBytes: this.queueBytes };
+      return out;
+    });
+  }
+
+  async removeNode(namespace: string, nodeId: string): Promise<void> {
+    await this.serial(() => {
+      this.ensureOpen();
+      this.nodes.delete(`${namespace}:${nodeId}`);
     });
   }
 
@@ -673,7 +982,6 @@ export class MemoryAdapter implements StorageAdapter {
 
   private releaseQueueBytes(job: MutableJob): void {
     if (job.payloadBytes > 0) {
-      this.queueBytes = Math.max(0, this.queueBytes - job.payloadBytes);
       job.payloadBytes = 0;
     }
   }

@@ -92,7 +92,11 @@ async function onMessage(msg) {
     busy = true;
     currentController = new AbortController();
     const signal = currentController.signal;
+    let timedOut = false;
+    const cpuStart = process.cpuUsage();
+    const wallStartNs = process.hrtime.bigint();
     const timer = setTimeout(() => {
+      timedOut = true;
       currentController.abort();
     }, Math.max(1, Number(msg.timeoutMs) || 60_000));
 
@@ -107,8 +111,22 @@ async function onMessage(msg) {
         },
       };
       const result = await handler(msg.payload, context);
+      const cpuDelta = process.cpuUsage(cpuStart);
+      const cpuTimeUs = cpuDelta.user + cpuDelta.system;
+      const execWallUs = Number(process.hrtime.bigint() - wallStartNs) / 1000;
       if (signal.aborted) {
-        failJob(msg.jobId, msg.leaseToken, msg.generation, 'JOB_CANCELLED', 'Job cancelled or timed out in worker', true);
+        send({
+          v: IPC_VERSION,
+          type: 'failed',
+          jobId: msg.jobId,
+          leaseToken: msg.leaseToken,
+          generation: msg.generation,
+          error: timedOut
+            ? { code: 'JOB_TIMEOUT', message: 'Job timed out in worker', retryable: false }
+            : { code: 'JOB_CANCELLED', message: 'Job cancelled in worker', retryable: false },
+          cpuTimeUs,
+          execWallUs,
+        });
       } else {
         send({
           v: IPC_VERSION,
@@ -117,12 +135,30 @@ async function onMessage(msg) {
           leaseToken: msg.leaseToken,
           generation: msg.generation,
           result: result === undefined ? null : result,
+          cpuTimeUs,
+          execWallUs,
         });
       }
     } catch (err) {
+      const cpuDelta = process.cpuUsage(cpuStart);
+      const cpuTimeUs = cpuDelta.user + cpuDelta.system;
+      const execWallUs = Number(process.hrtime.bigint() - wallStartNs) / 1000;
       const message = err && typeof err.message === 'string' ? err.message : 'Worker execution failed';
-      const code = err && typeof err.code === 'string' ? err.code : 'HANDLER_ERROR';
-      failJob(msg.jobId, msg.leaseToken, msg.generation, code, message, false);
+      const code = timedOut
+        ? 'JOB_TIMEOUT'
+        : err && typeof err.code === 'string'
+          ? err.code
+          : 'HANDLER_ERROR';
+      send({
+        v: IPC_VERSION,
+        type: 'failed',
+        jobId: msg.jobId,
+        leaseToken: msg.leaseToken,
+        generation: msg.generation,
+      error: { code, message, retryable: false },
+      cpuTimeUs,
+      execWallUs,
+      });
     } finally {
       clearTimeout(timer);
       currentController = null;
